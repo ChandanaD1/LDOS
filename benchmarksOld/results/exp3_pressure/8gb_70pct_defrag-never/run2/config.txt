@@ -1,0 +1,116 @@
+time: 2026-11-17 17:19:37
+kernel: 6.18.0-061800-generic
+experiment: exp3_pressure
+condition: defrag-never
+thp: always
+defrag: never
+size_mb: 8192
+avail_pct: 70
+margin_mb: 0
+target_free_mb: 5734
+node_free_before_fill_mb: 94665
+node_free_after_fill_mb: 5735
+seconds: 600
+repetition: 2
+
+/sys/kernel/mm/transparent_hugepage/enabled = [always] madvise never
+/sys/kernel/mm/transparent_hugepage/defrag = always defer defer+madvise madvise [never]
+/sys/kernel/mm/transparent_hugepage/shrink_underused = 1
+/sys/kernel/mm/transparent_hugepage/khugepaged/defrag = 1
+/sys/kernel/mm/transparent_hugepage/khugepaged/pages_to_scan = 4096
+/sys/kernel/mm/transparent_hugepage/khugepaged/scan_sleep_millisecs = 10000
+/proc/sys/vm/swappiness = 60
+/proc/sys/vm/page-cluster = 0
+/proc/sys/kernel/numa_balancing = 0
+/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor = performance
+
+--- swap ---
+Filename				Type		Size		Used		Priority
+/dev/sdb1                               partition	8387580		0		-2
+
+--- numa ---
+available: 2 nodes (0-1)
+node 0 cpus: 0 1 2 3 4 5 6 7 8 9 20 21 22 23 24 25 26 27 28 29
+node 0 size: 95298 MB
+node 0 free: 5733 MB
+node 1 cpus: 10 11 12 13 14 15 16 17 18 19 30 31 32 33 34 35 36 37 38 39
+node 1 size: 96757 MB
+node 1 free: 95867 MB
+node distances:
+node   0   1 
+  0:  10  21 
+  1:  21  10
+
+--- memory (MB) ---
+total        used        free      shared  buff/cache   available
+Mem:          192056       91220      101600           4         193      100836
+Swap:           8190           0        8190
+
+--- node 0 memory (after the filler) ---
+Node 0 MemTotal:       97586036 kB
+Node 0 MemFree:         5871412 kB
+Node 0 MemUsed:        91714624 kB
+Node 0 SwapCached:            0 kB
+Node 0 Active:            52800 kB
+Node 0 Inactive:          16884 kB
+Node 0 Active(anon):      49708 kB
+Node 0 Inactive(anon):    13052 kB
+Node 0 Active(file):       3092 kB
+Node 0 Inactive(file):     3832 kB
+Node 0 Unevictable:    90876920 kB
+Node 0 Mlocked:        90873848 kB
+Node 0 Dirty:                 0 kB
+Node 0 Writeback:             0 kB
+Node 0 FilePages:         13368 kB
+Node 0 Mapped:             8432 kB
+Node 0 AnonPages:      90933236 kB
+Node 0 Shmem:              3528 kB
+Node 0 KernelStack:        6392 kB
+Node 0 PageTables:       183064 kB
+Node 0 SecPageTables:      5708 kB
+Node 0 NFS_Unstable:          0 kB
+Node 0 Bounce:                0 kB
+Node 0 WritebackTmp:          0 kB
+Node 0 KReclaimable:      17148 kB
+Node 0 Slab:             173372 kB
+Node 0 SReclaimable:      17148 kB
+Node 0 SUnreclaim:       156224 kB
+Node 0 AnonHugePages:      2048 kB
+Node 0 ShmemHugePages:        0 kB
+Node 0 ShmemPmdMapped:        0 kB
+Node 0 FileHugePages:         0 kB
+Node 0 FilePmdMapped:         0 kB
+Node 0 Unaccepted:            0 kB
+Node 0 HugePages_Total:     0
+Node 0 HugePages_Free:      0
+Node 0 HugePages_Surp:      0
+
+--- node 0 zone watermarks, in 4 KB pages ---
+zone      DMA min 1
+zone      DMA low 4
+zone      DMA high 7
+zone      DMA managed 3840
+zone    DMA32 min 190
+zone    DMA32 low 605
+zone    DMA32 high 1020
+zone    DMA32 managed 415411
+zone   Normal min 10986
+zone   Normal low 34963
+zone   Normal high 58940
+zone   Normal managed 23977258
+zone  Movable min 32
+zone  Movable low 32
+zone  Movable high 32
+zone  Movable managed 0
+zone   Device min 0
+zone   Device low 0
+zone   Device high 0
+zone   Device managed 0
+
+--- memory knobs ---
+min_free_kbytes = 90112
+watermark_scale_factor = 10
+watermark_boost_factor = 15000
+swappiness = 60
+page-cluster = 0
+overcommit_memory = 0

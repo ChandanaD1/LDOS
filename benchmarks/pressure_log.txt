@@ -1,0 +1,50 @@
+setup: numa_balancing=0, governor=performance on 40 of 40 CPUs
+queue: exp3 -> exp4 -> exp5 -> exp6 -> exp7 (about 5.8 hours if no run is skipped)
+setup: page-cluster=0
+
+==== exp3: Baseline: clean swap, uniform random access ====
+2 runs, about 70 minutes if none is skipped
+[1/2] exp3, thp-off, repetition 1 ...
+    alloc 26 s | 713 accesses/s | resident 5381 MB, swapped 2813 MB | huge swap-outs 0, split first 0 | VALID
+[2/2] exp3, defrag-never, repetition 1 ...
+    alloc 16 s | 619 accesses/s | resident 5295 MB, swapped 2899 MB | huge swap-outs 1667, split first 0 | VALID
+exp3 done. results in /users/ChanDub1/benchmarks/results/exp3
+setup: page-cluster=0
+
+==== exp4: Aged swap ====
+2 runs, about 70 minutes if none is skipped
+[1/2] exp4, thp-off, repetition 1 ...
+    alloc 24 s | 696 accesses/s | resident 5064 MB, swapped 3130 MB | huge swap-outs 0, split first 0 | VALID
+[2/2] exp4, defrag-never, repetition 1 ...
+    alloc 20 s | 628 accesses/s | resident 5123 MB, swapped 3071 MB | huge swap-outs 431, split first 779 | VALID
+exp4 done. results in /users/ChanDub1/benchmarks/results/exp4
+setup: page-cluster=0
+
+==== exp5: Small swap and a moving hot window ====
+2 runs, about 70 minutes if none is skipped
+[1/2] exp5, thp-off, repetition 1 ...
+    alloc 24 s | 4874635 accesses/s | resident 5091 MB, swapped 3103 MB | huge swap-outs 0, split first 0 | VALID
+[2/2] exp5, defrag-never, repetition 1 ...
+    alloc 16 s | 949277 accesses/s | resident 5096 MB, swapped 3098 MB | huge swap-outs 2117, split first 192 | VALID
+exp5 done. results in /users/ChanDub1/benchmarks/results/exp5
+setup: page-cluster=0
+
+==== exp6: One hot 4 KB page inside every huge page (hot-scatter) ====
+2 runs, about 70 minutes if none is skipped
+[1/2] exp6, thp-off, repetition 1 ...
+    alloc 25 s | 6924 accesses/s | resident 5292 MB, swapped 2902 MB | huge swap-outs 0, split first 0 | VALID
+[2/2] exp6, defrag-never, repetition 1 ...
+    alloc 15 s | 6107 accesses/s | resident 5258 MB, swapped 2936 MB | huge swap-outs 1604, split first 0 | VALID
+exp6 done. results in /users/ChanDub1/benchmarks/results/exp6
+setup: page-cluster=0
+
+==== exp7: Control for exp6: the same hot bytes packed together (hot-contig) ====
+2 runs, about 70 minutes if none is skipped
+[1/2] exp7, thp-off, repetition 1 ...
+    alloc 24 s | 6909 accesses/s | resident 5098 MB, swapped 3096 MB | huge swap-outs 0, split first 0 | VALID
+[2/2] exp7, defrag-never, repetition 1 ...
+    alloc 16 s | 6158 accesses/s | resident 5261 MB, swapped 2933 MB | huge swap-outs 1589, split first 0 | VALID
+exp7 done. results in /users/ChanDub1/benchmarks/results/exp7
+
+queue summary: exp3: finished, exp4: finished, exp5: finished, exp6: finished, exp7: finished
+runs with validity problems are listed by analyze_pressure.py as excluded

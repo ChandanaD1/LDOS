@@ -1,0 +1,27 @@
+{
+  "experiment": "exp4",
+  "title": "Aged swap",
+  "varies": "swap state: 0.5% of swap slots are scattered over the whole swap area before the run",
+  "question": "If swap is fragmented before the run, how many huge-page evictions are split, and when (allocation step or access step)?",
+  "settings": {
+    "size_mb": 8192,
+    "avail_pct": 70,
+    "margin_mb": 0,
+    "seconds": 1800,
+    "reps": 1,
+    "conditions": [
+      "thp-off",
+      "defrag-never"
+    ],
+    "numa_node": 0,
+    "page_cluster": 0,
+    "pin_swap_mb": 0,
+    "age_ppm": 5000,
+    "age_fill_mb": 7900,
+    "pattern": "random",
+    "hot_pct": 100,
+    "window_mb": 1024,
+    "move_mb": 256,
+    "move_every": 120
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "experiment": "exp6",
+  "title": "One hot 4 KB page inside every huge page (hot-scatter)",
+  "varies": "access pattern: 90% of accesses go to one hot 4 KB page in each 2 MB region",
+  "question": "When every huge page contains a hot 4 KB piece, what does it cost that reclaim can only judge the huge page as a whole?",
+  "settings": {
+    "size_mb": 8192,
+    "avail_pct": 70,
+    "margin_mb": 0,
+    "seconds": 1800,
+    "reps": 1,
+    "conditions": [
+      "thp-off",
+      "defrag-never"
+    ],
+    "numa_node": 0,
+    "page_cluster": 0,
+    "pin_swap_mb": 0,
+    "age_ppm": 1000000,
+    "age_fill_mb": 7900,
+    "pattern": "hot-scatter",
+    "hot_pct": 90,
+    "window_mb": 1024,
+    "move_mb": 256,
+    "move_every": 120
+  }
+}

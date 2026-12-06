@@ -32,8 +32,8 @@ Output: lines of the form key=value on stdout, so a script can parse them.
 #define HUGE (2UL * 1024 * 1024)     // 2 MB = one huge page
 #define PAGES_PER_HUGE (HUGE / PAGE) // 512 small pages in one huge page
 
-enum pattern { PAT_RANDOM, PAT_SEQ, PAT_HOT_CONTIG, PAT_HOT_SCATTER };
-static const char *PAT_NAME[] = { "random", "sequential", "hot-contig", "hot-scatter" };
+enum pattern { PAT_RANDOM, PAT_SEQ, PAT_HOT_CONTIG, PAT_HOT_SCATTER, PAT_MOVING };
+static const char *PAT_NAME[] = { "random", "sequential", "hot-contig", "hot-scatter", "moving-hot" };
 
 // config settings
 struct config {
@@ -45,6 +45,9 @@ struct config {
     int pattern;          // which access pattern (enum pattern)
     int hot_pct;          // hot patterns: % of accesses sent to the hot pages
     size_t seq_step;      // sequential pattern: bytes to advance per access
+    size_t window_mb;     // moving-hot: size of the hot window
+    size_t move_mb;       // moving-hot: how far the window slides each time
+    int move_every;       // moving-hot: seconds between slides
 };
 
 static void parse_args(int argc, char **argv, struct config *cfg) {
@@ -57,6 +60,9 @@ static void parse_args(int argc, char **argv, struct config *cfg) {
         {"pattern",   required_argument, 0, 'p'},
         {"hot-pct",   required_argument, 0, 'h'},
         {"seq-step",  required_argument, 0, 'q'},
+        {"window-mb",  required_argument, 0, 'W'},
+        {"move-mb",    required_argument, 0, 'M'},
+        {"move-every", required_argument, 0, 'E'},
         {0, 0, 0, 0}};
     int o;
     while ((o = getopt_long(argc, argv, "", opts, NULL)) != -1) {
@@ -68,9 +74,12 @@ static void parse_args(int argc, char **argv, struct config *cfg) {
         case 'c': cfg->csv_path = optarg; break;
         case 'h': cfg->hot_pct = atoi(optarg); break;
         case 'q': cfg->seq_step = strtoull(optarg, NULL, 10); break;
+        case 'W': cfg->window_mb = strtoull(optarg, NULL, 10); break;
+        case 'M': cfg->move_mb = strtoull(optarg, NULL, 10); break;
+        case 'E': cfg->move_every = atoi(optarg); break;
         case 'p': {
             int found = -1;
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < 5; i++)
                 if (strcmp(optarg, PAT_NAME[i]) == 0) found = i;
             if (found < 0) { fprintf(stderr, "unknown pattern '%s'\n", optarg); exit(2); }
             cfg->pattern = found;
@@ -199,7 +208,8 @@ int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
         struct config cfg = { .size_mb = 8192, .seconds = 30, .write_pct = 50,
                           .seed = 88172645463325252ULL, .csv_path = NULL,
-                          .pattern = PAT_RANDOM, .hot_pct = 90, .seq_step = 64 };
+                          .pattern = PAT_RANDOM, .hot_pct = 90, .seq_step = 64, 
+                          .window_mb = 1024, .move_mb = 256, .move_every = 120};
     parse_args(argc, argv, &cfg);
     if (cfg.seq_step == 0 || cfg.seq_step % 8 != 0) { fprintf(stderr, "seq-step must be a positive multiple of 8\n"); return 1; }
     if (cfg.hot_pct < 0 || cfg.hot_pct > 100) { fprintf(stderr, "hot-pct must be 0 to 100\n"); return 1; }
@@ -278,10 +288,18 @@ int main(int argc, char **argv) {
     cpu_snapshot(&u0, &s0, &f0);
     double start = now_sec();
     size_t seq_off = 0;
+
+    size_t win_pages = (cfg.window_mb << 20) / PAGE, move_pages = (cfg.move_mb << 20) / PAGE, win_start = 0;
+    if (win_pages == 0 || win_pages > npages || cfg.move_every <= 0) { fprintf(stderr, "bad window settings\n"); return 1; }
+    if (cfg.pattern == PAT_MOVING)
+        printf("window_mb=%zu\nmove_mb=%zu\nmove_every=%d\n", cfg.window_mb, cfg.move_mb, cfg.move_every);
+
     while (!atomic_load_explicit(&g_stop, memory_order_relaxed)) {
         uint64_t r = rng_next(&rng);
         size_t page, slot = (r >> 40) & 511;      // which 8-byte slot inside the page
         volatile uint64_t *addr;
+         if (cfg.pattern == PAT_MOVING && (n & 63) == 0)
+            win_start = ((size_t)((now_sec() - start) / cfg.move_every) * move_pages) % npages;
         if (cfg.pattern == PAT_RANDOM) {
             page = r % npages;                    // exactly as in Experiment 1
             addr = (volatile uint64_t *)(base + page * PAGE + slot * 8);
@@ -289,6 +307,13 @@ int main(int argc, char **argv) {
             addr = (volatile uint64_t *)(base + seq_off);   // next position in order
             seq_off += cfg.seq_step;
             if (seq_off >= size) seq_off = 0;     // wrap to the start
+        } else if (cfg.pattern == PAT_MOVING) {
+            uint64_t r2 = rng_next(&rng);
+            if ((int)(r2 % 100) < cfg.hot_pct)
+                page = (win_start + (r2 >> 32) % win_pages) % npages;   // inside the window
+            else
+                page = r % npages;                                         // anywhere
+            addr = (volatile uint64_t *)(base + page * PAGE + slot * 8);
         } else {                                  // hot-contig or hot-scatter: same code, different list
             uint64_t r2 = rng_next(&rng);
             if ((int)(r2 % 100) < cfg.hot_pct)

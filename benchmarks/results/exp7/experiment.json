@@ -1,0 +1,27 @@
+{
+  "experiment": "exp7",
+  "title": "Control for exp6: the same hot bytes packed together (hot-contig)",
+  "varies": "access pattern: 90% of accesses go to the same amount of hot data, packed in 8 huge pages",
+  "question": "Same amount of hot data as exp6, but concentrated in a few huge pages: how much of exp6's cost disappears?",
+  "settings": {
+    "size_mb": 8192,
+    "avail_pct": 70,
+    "margin_mb": 0,
+    "seconds": 1800,
+    "reps": 1,
+    "conditions": [
+      "thp-off",
+      "defrag-never"
+    ],
+    "numa_node": 0,
+    "page_cluster": 0,
+    "pin_swap_mb": 0,
+    "age_ppm": 1000000,
+    "age_fill_mb": 7900,
+    "pattern": "hot-contig",
+    "hot_pct": 90,
+    "window_mb": 1024,
+    "move_mb": 256,
+    "move_every": 120
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "experiment": "exp3",
+  "title": "Baseline: clean swap, uniform random access",
+  "varies": "nothing (this is the baseline)",
+  "question": "With swap empty, are huge pages swapped out whole, or split first?",
+  "settings": {
+    "size_mb": 8192,
+    "avail_pct": 70,
+    "margin_mb": 0,
+    "seconds": 1800,
+    "reps": 1,
+    "conditions": [
+      "thp-off",
+      "defrag-never"
+    ],
+    "numa_node": 0,
+    "page_cluster": 0,
+    "pin_swap_mb": 0,
+    "age_ppm": 1000000,
+    "age_fill_mb": 7900,
+    "pattern": "random",
+    "hot_pct": 100,
+    "window_mb": 1024,
+    "move_mb": 256,
+    "move_every": 120
+  }
+}

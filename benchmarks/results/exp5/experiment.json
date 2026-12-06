@@ -1,0 +1,27 @@
+{
+  "experiment": "exp5",
+  "title": "Small swap and a moving hot window",
+  "varies": "swap size (4000 MB of swap is occupied by one solid block) AND access pattern (moving window). Both change together on purpose: the spiral needs both at once.",
+  "question": "Without artificial fragmentation, does swap run out of free 2 MB regions during the access step, and do splits start once it does?",
+  "settings": {
+    "size_mb": 8192,
+    "avail_pct": 70,
+    "margin_mb": 0,
+    "seconds": 1800,
+    "reps": 1,
+    "conditions": [
+      "thp-off",
+      "defrag-never"
+    ],
+    "numa_node": 0,
+    "page_cluster": 0,
+    "pin_swap_mb": 4000,
+    "age_ppm": 1000000,
+    "age_fill_mb": 7900,
+    "pattern": "moving-hot",
+    "hot_pct": 100,
+    "window_mb": 1024,
+    "move_mb": 256,
+    "move_every": 60
+  }
+}
