@@ -165,7 +165,7 @@ def parse_perf(path):
 
 
 def run_memhog(run_dir, size_mb, seconds, write_pct=50, numa_node=0, sampler_node=1,
-               perf_events=None, perf_path=None, extra_args=None):
+               perf_events=None, perf_path=None, extra_args=None, disk=None):
     """One complete measurement. Leaves memhog.csv, memhog.out, counters.csv, perf.txt (if perf is used)
     and summary.json in run_dir, and returns the summary as a dict."""
     perf_path = perf_path or PERF
@@ -175,6 +175,8 @@ def run_memhog(run_dir, size_mb, seconds, write_pct=50, numa_node=0, sampler_nod
 
     # 1. Start the sampler first (on another NUMA node, so it never competes with the worker).
     sampler_cmd = [sys.executable, SAMPLER, "--out", counters_csv]
+    if disk:
+        sampler_cmd += ["--disk", disk]                # also record I/O counters of the swap device
     if sampler_node is not None:
         sampler_cmd = ["numactl", "--cpunodebind=%d" % sampler_node] + sampler_cmd
     sampler = subprocess.Popen(sampler_cmd)

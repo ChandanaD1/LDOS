@@ -34,6 +34,55 @@ def swap_devices():
     return out
 
 
+def swap_disk_name():
+    """Short name of the first swap device as /proc/diskstats lists it (e.g. 'sdb1'), or None."""
+    devices = swap_devices()
+    return os.path.basename(os.path.realpath(devices[0][0])) if devices else None
+
+
+def swap_disk_is_rotational():
+    """'1' = spinning disk, '0' = SSD/RAM-like, 'n/a' = unknown. The kernel allocates swap slots differently for the
+    two kinds, so results from different kinds of devices must not be mixed."""
+    name = swap_disk_name()
+    if not name:
+        return "n/a"
+    sysdir = os.path.realpath("/sys/class/block/" + name)
+    if os.path.exists(os.path.join(sysdir, "partition")):      # a partition: the flag lives on the whole disk
+        sysdir = os.path.dirname(sysdir)
+    return read_file(os.path.join(sysdir, "queue", "rotational"))
+
+
+def disk_latency_probe(seconds=20, span_mb=3500):
+    """Control measurement of the swap DEVICE alone: average time of random 4 KB reads (O_DIRECT, so the page cache
+    is bypassed) in the first span_mb of the swap partition, where swap data lives. Run while swap is empty and no
+    experiment is running. If THP-on runs systematically show a slower device here, the device (or the run order)
+    explains the difference, not THP. Returns milliseconds per read, or None if it could not be measured."""
+    import mmap
+    import random
+    devices = swap_devices()
+    if not devices:
+        return None
+    try:
+        fd = os.open(devices[0][0], os.O_RDONLY | os.O_DIRECT)
+    except OSError:
+        return None
+    buf = mmap.mmap(-1, 4096)                                  # page-aligned buffer, as O_DIRECT requires
+    rng, n, spent = random.Random(1), 0, 0.0
+    end = time.time() + seconds
+    try:
+        while time.time() < end:
+            off = rng.randrange(span_mb * 256) * 4096          # a random 4 KB-aligned offset
+            t = time.time()
+            os.preadv(fd, [buf], off)
+            spent += time.time() - t
+            n += 1
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return 1000.0 * spent / n if n else None
+
+
 def reset_swap():
     """Empty the swap area: swap off, then swap the same device(s) back on. Run it only when no
     program is using swap. Raises RuntimeError if it cannot restore swap."""

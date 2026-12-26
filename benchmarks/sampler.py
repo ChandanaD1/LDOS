@@ -125,7 +125,28 @@ def read_node_free(node=0):
         pass
     return ""
 
-def snapshot(pids):
+DISK_COLUMNS = ["disk_reads", "disk_read_sectors", "disk_read_ms",
+                "disk_writes", "disk_write_sectors", "disk_write_ms", "disk_busy_ms"]
+
+
+def read_disk(name):
+    """Cumulative I/O counters of one block device from /proc/diskstats (all values only go up).
+    The time columns are summed over all requests, so  d(disk_read_ms) / d(disk_reads)  is the average
+    time one read took (queueing plus the device itself). Empty strings if no device was given."""
+    if not name:
+        return {k: "" for k in DISK_COLUMNS}
+    with open("/proc/diskstats") as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 14 and p[2] == name:
+                # p[3] reads done, p[5] sectors read, p[6] ms reading, p[7] writes done, p[9] sectors written,
+                # p[10] ms writing, p[12] ms the device was busy
+                vals = [p[3], p[5], p[6], p[7], p[9], p[10], p[12]]
+                return dict(zip(DISK_COLUMNS, vals))
+    return {k: "" for k in DISK_COLUMNS}
+
+
+def snapshot(pids, disk=None):
     vm, mi, mt = read_vmstat(), read_meminfo(), read_mthp()
     row = {"epoch": round(time.time(), 3)}
     for k in VMSTAT_KEYS + ["allocstall"]:
@@ -137,6 +158,7 @@ def snapshot(pids):
         row["mthp2M_" + k] = mt.get(k, "")
     for name in KTHREADS:
         row["cpu_%s_s" % name] = cpu_seconds(pids.get(name))
+    row.update(read_disk(disk))
     return row
 
 
@@ -144,6 +166,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--interval", type=float, default=1.0)
+    ap.add_argument("--disk", default=None, help="block device to track, as named in /proc/diskstats (e.g. sdb1)")
     a = ap.parse_args()
 
     stop = []
@@ -155,7 +178,7 @@ def main():
     nxt = time.time()
     with open(a.out, "w") as out:
         while not stop:
-            row = snapshot(pids)
+            row = snapshot(pids, a.disk)
             if header is None:
                 header = list(row.keys())
                 out.write(",".join(header) + "\n")

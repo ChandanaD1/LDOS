@@ -1,10 +1,235 @@
-sudo apt install python3-matplotlib
+THP vs Reclaim: Research Notes
+LDOS Lab, kernel memory management. Status as of December 25, 2026 (results of the cumulative exp3-7 run are analysed in section 5.2; harness changes made afterwards are in section 6).
 
-experiment 1: sudo python3 exp1.py
-sudo python3 analyze_exp1.py 
+==============
+1. Project overview
+==============
 
-experiment 2: sudo python3 exp2.py
-sudo python3 analyze_exp1.py --root results/exp2_patterns
+Goal of the lab. The LDOS lab is building an operating system whose policies are driven by machine learning. My sub-project is about kernel memory management policies that each work well alone but can work against each other in unusual situations. The pair I study is transparent huge pages (THP) and reclaim, which is the kernel's process of freeing memory, carried out in the background by a kernel thread called kswapd.
 
-experiment 2: sudo python3 exp3.py
-sudo python3 analyze_exp3.py
+Problem statement from the grad students: When swap space is fragmented and no free 2 MB region exists in swap, kswapd cannot write a huge page to swap in one piece. It must first split the huge page into 512 separate 4 KB pages, which is expensive and destroys a huge page that the kernel worked to create. When the data is later read back from swap, only 4 KB pages come back, so swap space becomes more fragmented, which makes further splits more likely. This feedback loop is called the spiral. Possible solutions mentioned so far include controlling how aggressively the kernel creates huge pages under memory pressure.
+
+Research questions:
+Under memory pressure, how often are huge pages swapped out whole, and how often are they split first?
+What makes splits start, and when during a run do they start?
+Do splits hurt performance once the system is running in a steady state?
+Longer term: can a learned policy decide better than the kernel's fixed rules when to protect huge pages and when to give up memory?
+
+Environment:
+Linux kernel 6.18, running on a CloudLab machine with at least two NUMA nodes. A NUMA node is a group of CPU cores together with the memory attached to them; all experiments run on node 0.
+The node (Cisco UCSC-C220-M5SX) has two disks: an Intel SSD (sda, 447 GB, holds the root filesystem and, by default, an 8 GB swap partition /dev/sda99) and a 1.1 TB spinning disk (sdb, empty). The November results used an 8 GB swap partition on the spinning disk (/dev/sdb1). So the swap device IS selectable: SSD swap is the default on a fresh node, HDD swap needs a partition on sdb (6.3). Results from different devices are kept apart with --tag and the device is recorded in every config.txt. Node 0 has 95 GB. On the spinning disk this matters for interpreting results: random 4 KB reads from swap are very slow, so programs under swap pressure complete only hundreds of accesses per second instead of millions.
+
+==============
+2. Background: how the two policies work
+==============
+
+2.1 Pages, huge pages, and why they are faster
+The kernel normally hands out memory in 4 KB pieces called pages. THP lets it hand out 2 MB pieces instead, where one 2 MB huge page equals 512 normal pages. A huge page must be backed by 2 MB of physical memory that is contiguous and aligned to a 2 MB boundary, and the matching virtual address range must also be aligned.
+
+The advantage comes from address translation. Every memory access must convert a virtual address to a physical address using the page table. The processor keeps recent translations in a small cache called the TLB (translation lookaside buffer), and each TLB entry covers exactly one page. With 4 KB pages, a TLB with about 3,000 entries covers only about 12 MB of memory. With 2 MB pages the same TLB covers about 6 GB. A program that accesses a large range of memory randomly therefore misses the TLB constantly with 4 KB pages, and each miss requires walking the page table. A huge page also shortens that walk, because the final level of the page table is skipped.
+
+The disadvantages are these:
+Finding 2 MB of contiguous aligned physical memory is hard once the machine has been running for a while, and getting it may require expensive work such as moving pages or freeing memory.
+Zeroing a 2 MB page inside a page fault is slower than zeroing 4 KB.
+A huge page wastes memory when the program only uses a small part of it.
+In short, the kernel spends effort and memory flexibility now to get faster address translation later.
+
+2.2 How a huge page is created
+At page-fault time (synchronous). A program touches an address that has no physical memory yet, and the kernel's page-fault handler runs. If the surrounding 2 MB range is eligible (anonymous memory, not opted out, fits entirely inside one memory mapping, and the settings allow it), the kernel tries to allocate a whole 2 MB page and zeroes it. If no free 2 MB block exists, the defrag setting decides what happens (see below).
+
+By khugepaged (asynchronous): khugepaged is a background kernel thread that scans programs' memory for 2 MB-aligned ranges currently backed by separate 4 KB pages. When it finds one, it allocates a huge page, copies the contents in, and replaces the 512 small pages with it. This is called a collapse. It makes THP useful for programs whose memory was first faulted in as small pages.
+On request. A program can ask for a collapse immediately with the MADV_COLLAPSE option of the madvise system call. A system call is how a program asks the kernel to do something, and madvise is the one a program uses to tell the kernel how it will use a memory range.
+
+2.3 The THP settings (knobs)
+A knob is a file in Linux that the kernel reads to decide how to behave; you change it by writing a value into the file.
+- enabled (always, madvise, never): which memory may use THP at all. Always means any eligible anonymous memory; madvise means only ranges where the program asked for huge pages; never means off. There are also per-size versions, because newer kernels support huge page sizes other than 2 MB. The 2 MB size follows the top-level setting by default and the other sizes are off.
+- defrag: how hard the page-fault path works to get a 2 MB page when none is free.
+never: do not try, use 4 KB pages immediately.
+defer: do not stall; use a 4 KB page now and wake the background threads (kswapd and kcompactd, the background compaction thread) to prepare memory so that khugepaged can install a huge page later.
+defer+madvise: stall and compact directly only for ranges where the program asked for huge pages; defer for everything else.
+madvise (the default): stall and reclaim or compact directly only for ranges where the program asked for huge pages.
+always: stall in the page fault, directly reclaiming and compacting until a 2 MB page is available.
+khugepaged settings: pages_to_scan and scan_sleep_millisecs (how fast it scans), alloc_sleep_millisecs (back-off after a failed allocation), defrag (whether it may do direct compaction), and the tolerance settings max_ptes_none, max_ptes_swap and max_ptes_shared, which control how incomplete a 2 MB range may be and still be collapsed. A higher max_ptes_none allows more wasted memory.
+use_zero_page: a read of untouched memory maps a shared zero huge page instead of allocating.
+shrink_underused: under memory pressure, split huge pages that are mostly zero-filled. This knob needs to be verified on 6.18.
+
+2.4 How a huge page is undone
+A huge page is split back into small pages when part of it is unmapped, when reclaim needs to evict it (reclaim normally works on small pages), or when the kernel handles it from the deferred split list, which holds partly used huge pages that are split only under memory pressure. Because creation needs free contiguous memory and reclaim and compaction produce it, while reclaim also breaks huge pages down, the two policies can undo each other's work.
+
+2.5 Reclaim
+Reclaim frees physical memory by evicting whichever pages are least valuable. The cost shows up later: when a program touches an evicted page it takes a page fault and the data is read back from swap or from the file.
+
+What can be evicted.
+File-backed pages (cached copies of file contents): if clean, simply drop; if dirty, write back first.
+Anonymous pages (heap, stack, ordinary allocated memory): no copy exists on disk, so the page must be written to swap before the memory is reused. This is the expensive case, and it is the one our experiments exercise.
+Kernel caches (cached kernel objects): released through callbacks.
+
+When reclaim runs (watermarks). Each memory zone has three thresholds on the number of free pages:
+At or above the high watermark, nothing is needed and kswapd sleeps.
+Below the low watermark, the next allocation wakes kswapd, which reclaims in the background until free memory is back above high.
+Below the min watermark, kswapd is not keeping up, so the allocating thread must reclaim by itself before it can continue. This is direct reclaim. It stalls the application and is the main source of latency spikes. The memory below min is a reserve for critical kernel allocations.
+For a 2 MB request, what matters is whether enough contiguous memory is free, not just the total.
+
+Which pages are chosen. The kernel keeps pages on lists ordered by how recently they were used (least recently used, or LRU, lists), and reclaim scans from the end holding the least recently used pages. The processor sets an accessed bit in a page's table entry whenever the page is touched, and reclaim checks and clears it. A huge page is a single entry on these lists with a single accessed bit, so any touch inside it makes the whole 2 MB look recently used. Linux 6.18 can use a multi-generational version of these lists (MGLRU), which changes how pages are ranked. It is ON on our machine (/sys/kernel/mm/lru_gen/enabled = 0x0007, recorded in every config.txt), so reclaim here is MGLRU reclaim, not the classic two-list version. The exact eviction logic is in the kernel source file mm/vmscan.c (as far as I know, the function shrink_folio_list does the per-page work), and still needs to be read
+.
+How an anonymous page is evicted. The page is isolated from the lists; if it is mapped into processes it is unmapped from each one (costly, because it requires finding every mapping and flushing translation caches on other cores); it is written to swap; and its frame is freed.
+
+Swap. Swap is divided into slots that each hold one 4 KB page. To make whole huge pages possible, the kernel groups slots into clusters of 512 slots, which is 2 MB. A huge page can be written in one operation only if a completely free cluster exists. Otherwise the kernel splits the huge page and places the 512 small pages in whatever free slots exist, which is the slow path. The two outcomes are counted separately: thp_swpout (swapped out whole) and thp_swpout_fallback (split first, then swapped out). The counter thp_split_page counts all splits for any reason. Compaction does not help in swap, because moving swapped data requires disk access.
+
+Reclaim versus compaction. Reclaim increases the amount of free memory by freeing the coldest pages wherever they are. Compaction increases contiguity by moving pages together; it frees nothing.
+
+2.6 Why the two policies conflict
+There are two places where the conflict can happen, and keeping them separate avoids confusion.
+
+In physical memory (RAM). Creating a huge page needs a contiguous free 2 MB block. Reclaim frees scattered small pages, which leaves many small gaps but not necessarily a large one, so a huge-page request may trigger heavy direct reclaim and compaction (with defrag always) or fall back to small pages (with defrag never). Reclaim also splits huge pages to evict part of them, and khugepaged may later rebuild them, which can repeat and waste work. Huge pages that are only partly used raise memory consumption, which in turn causes more reclaim.
+
+In swap space. This is the spiral described in Section 1 and the focus of the current experiments. Whole-page eviction needs free 2 MB clusters in swap; once swap is fragmented, evictions are split; and swap-ins return only 4 KB pages, which keep swap fragmented.
+
+The word memory pressure can mean either that memory is full or that free memory is fragmented. The current experiments create the first kind: a helper program fills RAM so that the test program does not fit. They do not deliberately fragment RAM.
+
+==================
+3. Baseline results with plenty of free memory (experiments 1 and 2)
+==================
+
+These two experiments used 8 GB arrays, THP always versus never, with no memory pressure. They are not part of the current plan and do not need to be rerun. Their value is as motivation: they show what the kernel gains by keeping huge pages.
+
+Experiment 1 (random access).
+Allocation took 1.73 s with THP on versus 4.92 s with THP off, about 2.8 times faster, because there were 4,106 page faults instead of 2,097,162.
+Random accesses ran at about 25.2 million per second versus 16.9 million, about 1.5 times faster.
+The share of loads that missed the translation cache fell from 38.1% to 24.6%, supporting the claim that the speedup comes from fewer translation misses.
+
+Experiment 2 (access patterns). The THP-on speedup depends on the access pattern: random 1.46 times, sequential 1.05 times (streaming rarely misses the translation cache even with small pages), hot-contig 1.30 times, hot-scatter 1.41 times. The speedup is not proportional to the reduction in misses (hot-contig reduced misses 11 times but is only 1.3 times faster), so translation misses are not the whole story.
+
+===============
+4. The test setup
+===============
+
+4.1 Programs
+memhog is the workload. Its allocation step touches every 4 KB page of an array once and measures how long that takes. Its access step then reads and writes inside the array for a fixed time and reports accesses per second once per second. 50% of accesses also write, so every page becomes dirty and must really be written to swap when evicted. A fixed random seed makes the access sequence the same in every run. 
+
+Access patterns:
+random: uniform over the whole array.
+sequential: walks through the array in 64-byte steps.
+hot-contig: a share of accesses (hot-pct, 90% where used) goes to 4,096 hot pages (16 MB) packed together at the start of the array; the rest go anywhere.
+hot-scatter: the same number of hot pages, but exactly one hot 4 KB page at a random position inside every 2 MB region.
+moving-hot: all accesses fall in a window (1 GB) that slides forward by a fixed amount (256 MB) at a fixed interval, so memory behind the window becomes cold.
+
+filler creates memory pressure. It allocates and locks memory on node 0 (locked memory can never be swapped out) until node 0 has only a target amount free, then waits. With an 8 GB array and 70% available, about 5.7 GB stays free for memhog, so roughly 2.3 GB or more must live in swap, which fits in the 8 GB partition.
+
+swapager prepares the swap area before a run. It pushes pages out to swap and frees all but some. Keeping a small random share (for example 0.5% of slots) scatters single used slots over the whole swap area, so very few completely free 2 MB clusters remain (aged swap). Keeping everything pins one solid block, which shrinks the usable swap without fragmenting it. It also has a probe mode that swaps out a block of huge pages and then a block of small pages and reports how many went whole, how many were split, and how long it took. That mode is not yet part of the experiments.
+sampler records kernel counters once per second into a file, so that a run's behavior can be seen over time. All values are cumulative; differences give rates.
+
+pressure.py runs a named experiment; analyze_pressure.py produces tables and plots; common.py and pressure_env.py hold shared helpers.
+
+4.2 What is held constant in every run
+Swap is emptied before each run; every swap-in reads exactly one 4 KB page (page-cluster set to 0); memhog and the filler are pinned to node 0 and the sampler runs on the other node so it does not compete; automatic page migration between nodes is off; the processor clock is fixed at maximum; the file cache is dropped and memory is compacted before each run; and conditions are interleaved so that slow drift on the machine affects both equally.
+
+4.3 What is recorded
+From memhog: accesses per second each second, allocation time, major faults, resident and swapped memory after allocation and at the end, and memory backed by huge pages.
+Kernel counters:
+thp_fault_alloc: page faults that received a 2 MB page directly. thp_fault_fallback: attempts that fell back to 4 KB.
+thp_swpout and thp_swpout_fallback: huge pages swapped out whole versus split first. thp_split_page: all splits. thp_collapse_alloc: huge pages rebuilt by khugepaged.
+pswpout and pswpin: 4 KB pages written to and read from swap. pgmajfault: faults that needed disk reads.
+pgscan_kswapd, pgsteal_kswapd: pages examined and freed by background reclaim. pgscan_direct, pgsteal_direct: the same for the program's own reclaim. allocstall: how often a program had to stall to reclaim.
+compact_stall: how often a program had to compact memory itself.
+CPU time of kswapd, kcompactd and khugepaged, and free swap over time.
+I/O counters of the swap device itself (added December 2026; from /proc/diskstats): reads and writes completed, sectors, and the time spent on them, so that the average time per read and per write can be computed. Also a control measurement before every run: the average time of random 4 KB reads from the idle swap device (20 s, O_DIRECT, no page cache), which tells us whether the device behaves the same before THP-off runs and before THP-on runs.
+Derived by the analyzer: the median accesses per second (the mean is misleading, see 5.3); the share of seconds a run spent at memory speed (more than 1,000,000 accesses/s, which is only possible when nothing waits for swap) and the time at which it first reached and then lost memory speed; time per major fault (access time divided by major faults) and the program's CPU time per major fault; the share of huge-page evictions that were split; the same counts separately for the allocation step and the access step; the time when splitting began (the tenth cumulative split); throughput in the 300 seconds before and after that moment; and swap-ins per swap-out.
+Each run's configuration file records the kernel version, all THP and memory settings including per-size THP, the MGLRU setting, swap, node layout, and the node's reclaim watermarks.
+
+4.4 Validity checks
+A run is excluded from analysis if: the filler did not reach its target free memory, swap was not empty at the start, the swap contents after preparation did not match what swapager expected, an out-of-memory kill occurred, no pages were swapped out (so there was no pressure), swapager exited during the run, or the THP counters contradict the condition (huge pages obtained with THP off, or none with THP on).
+
+=============
+5. Experiments
+=============
+
+5.1 Standard design
+All experiments use the same settings except for one variable each: an 8 GB array, 70% available memory, 1,800 seconds of access, 50% writes, THP off versus THP on with defrag never, and one run per condition. Each run needs about 35 minutes including setup, so each experiment takes about 1.2 hours per repetition. Repetitions alternate the order of the two conditions (THP off first, then THP on first, ...). In the cumulative exp3-7 run THP off always ran first, so run order was not controlled. Defrag never is used for THP on because it keeps the allocation path from stalling to create huge pages, so differences come from how reclaim and swap treat huge pages.
+exp3: baseline. Clean (empty) swap and random access.
+exp4: aged swap. Identical to exp3 except 0.5% of swap slots are scattered across the swap area before the run.
+exp5: small swap and a moving hot window. 4,000 MB of swap is occupied by one solid block, and the access pattern is the moving window (1 GB window sliding 256 MB every 60 seconds). Two things change together on purpose, because splits require both that reclaim keeps choosing huge pages and that swap runs out of free 2 MB clusters.
+exp6: hot page inside every huge page. Hot-scatter pattern with 90% of accesses to the hot pages.
+exp7: control for exp6. Hot-contig pattern with the same amount of hot data packed into 8 huge pages.
+exp8: control for exp5. The same moving window with clean (empty) swap. Defined, not run yet. If THP-on throughput still collapses here, where no huge page can ever be split, splitting is not what caused the collapse in exp5.
+probe: not a memhog run. swapager's probe mode pushes 1 GB of huge pages and then 1 GB of 4 KB pages to swap and reports how many huge pages went whole, how many were split first, and how long it took until the data was on disk, on clean swap and on aged swap (0.5%). It measures the cost of one eviction, whole versus split, directly, without the disk-bound access step. Run with: sudo python3 pressure.py probe (3 repetitions by default, about 25 minutes).
+Status of exp6 and exp7: as designed they cannot distinguish the two layouts (reasons in 5.2), so their result is a null result about the design, not evidence that the layout does not matter. Do not rerun them unchanged; they are to be redesigned first.
+
+5.2 Results of the cumulative run of exp3-7 (one run per condition, December 2026)
+These are single runs: a difference of 10% or less is not established until repetitions confirm it. THP on means defrag never.
+
+exp3, clean swap. 0 of 1,667 huge-page evictions were split. 1,499 of the evictions happened during allocation and only 168 during the 1,800 s access step. About 80% of all pages written to swap (1,667 x 512 of 1.06 million) went out inside whole huge pages, so the earlier hypothesis that few huge pages are evicted is refuted for the allocation step. In the access step few huge pages are evicted (168), which fits the idea that under uniform random access every huge page looks equally recently used. Allocation took 15.6 s with THP on versus 26.1 s with THP off. kswapd used 3.1 s of CPU with THP on versus 7.5 s with THP off, so THP makes reclaim cheaper per byte reclaimed. Throughput was 619 accesses/s with THP on versus 713 with THP off.
+
+exp4, aged swap. 779 of 1,210 huge-page evictions (64%) were split, almost all (771) during allocation. The first split came 6 s after the start. Allocation took 20.2 s versus 15.6 s on clean swap (29% slower), pages examined by the program's own reclaim rose from 59,000 to 889,000, and allocation stalls from 58 to 499. Steady-state throughput was unaffected (628 versus 619). So fragmented swap costs time during allocation; no cost has been shown in steady state.
+
+exp5, small swap and moving window. The mean throughput (4.87 million versus 949,000 accesses/s) is meaningless because the run has two states: waiting for the disk (about 300 accesses/s) and running from RAM (11 to 13 million/s). What happened:
+- Both conditions started swap-bound with the window (1 GB, moving 256 MB every 60 s) over swapped-out memory, and both reached memory speed once the window reached memory that was resident (THP off at 982 s, THP on at 920 s). With everything resident, THP on was 16% faster (13.0 versus 11.2 million/s). That is the address-translation benefit.
+- THP on lost memory speed at about 1,037 s: the window moved onto memory that THP on had swapped out. THP off did not lose it until 1,766 s, when its window wrapped around to the start of the array (which is swapped out in both runs). THP off spent 44% of the access step at memory speed, THP on 7%.
+- Splitting began later: the tenth split came at 1,288 s and there were 192 in total. So the throughput collapse came about 250 s BEFORE the first split and cannot be caused by it. The earlier claim that exp5 is the clearest evidence of the spiral is withdrawn. What exp5 does show: with 4,000 MB of swap pinned, 630 huge pages were swapped out whole during the access step (roughly the free 2 MB clusters), and splits started afterwards, which is the free-cluster mechanism of section 2.5.
+- THP on had almost twice the swap-ins (465,000 versus 249,000). Open question: why did THP on lose the memory ahead of the window while THP off kept it? Candidates: reclaim evicts 512 pages at a time with THP on, so while the window was being swapped in during the first 900 s it also evicted the region the window would reach later; or THP on's memory had a different layout. exp8 and a plot of where the resident memory sits are the next steps.
+
+exp6 and exp7. Throughput was 6,107 (hot-scatter) versus 6,158 (hot-contig) with THP on, and 6,924 versus 6,909 with THP off: the layouts are indistinguishable, and the README's earlier prediction (more swap-ins with scattered hot pages) did not appear. This is probably the design, not the kernel:
+- 10% of accesses are uniform over the whole array, about 690 per second over 4,096 huge pages, so every huge page is touched about every 6 s in both patterns and looks recently used either way.
+- The hot data is only 16 MB. After it faults back in from swap it sits in memory as ordinary 4 KB pages in both patterns. In hot-contig the hot block is at the start of the array, which is allocated first and evicted first, so it was never protected as huge pages either.
+- After warm-up nothing competes for memory (the filler is static), so reclaim has nothing left to decide.
+- Throughput is limited by the disk (see below).
+
+Time per major fault. In every swap-bound run THP off waited 4.0 ms per fault and THP on 4.4 ms (exp3 4.02/4.46, exp4 3.96/4.35, exp6 4.00/4.43, exp7 3.98/4.41), while the kernel's CPU time per fault was identical (about 38 us). So the extra 0.4 ms is time spent waiting for the device, independent of access pattern and of splitting. This explains the roughly 12% lower steady-state throughput of THP on. Per-fault CPU is equal, miss rates are similar (35% versus 36%), and no 2 MB swap-in happens (mthp2M_swpin was 0 in every THP-on run), so the swap-ins are plain 4 KB reads. Whether the cause is the disk itself, the layout of the swap slots, or simply the fixed run order is not known yet. It is being investigated with the new device counters, the control measurement, the alternating run order and the repetitions (5.4).
+
+5.3 Interpretation and open questions
+Do splits hurt in steady state? Still not shown. Throughput in the swap-bound regime is the disk's random-read rate, divided by the miss rate. That rate is nearly the same however the pages were evicted. Costs of splitting are more likely in allocation time, direct reclaim, kswapd CPU and the time spent writing to swap (a whole huge page is one sequential 2 MB write, a split page is 512 scattered 4 KB writes). The probe measures the write cost directly.
+
+Why accesses per second is a poor summary. A run can be in one of two states: swap-bound (about 300 to 7,000 accesses/s, depending on the pattern) or memory-bound (millions/s). A mean over a run that spends part of its time in each state describes neither state; it mostly reflects the fraction of time in the fast state. The analyzer therefore reports the median second, the share of seconds at memory speed, when memory speed was first reached and when it was lost, and the time per major fault. In a run that stays in one state, the median and the mean agree.
+
+How does reclaim choose pages? Needs reading the kernel source (mm/vmscan.c and, because MGLRU is on, mm/vmscan.c's lru_gen code; mm/swapfile.c and mm/swap_state.c for swap slots and the fallback; mm/huge_memory.c for the split).
+
+What does it cost that a huge page is judged as a whole? exp6/exp7 did not answer this (see 5.2). A valid test needs: (1) almost no uniform background accesses, (2) the hot data placed where it is allocated last, so that it starts out in resident huge pages, (3) a continuous demand for new memory so that reclaim keeps deciding, for example a second program or a sliding window, and (4) a measurement that is not dominated by the disk. To be designed together with the grad students' input.
+
+Swap device type matters. As far as I know (to be verified in mm/swapfile.c), the kernel allocates swap slots differently for a spinning disk (mostly sequentially) than for an SSD or RAM-like device (per-CPU clusters). Results on the HDD therefore cannot be assumed to hold on faster swap. The planned control is a RAM-backed swap device (zram): no disk latency, the policy effects remain (section 6 has the procedure). Treat it as a second device axis and keep the results separate (--tag).
+
+5.4 How the 12% THP-on gap is being investigated
+1. Already known: the gap is in time waiting per fault (4.4 versus 4.0 ms), not in CPU per fault.
+2. Device counters: average time per read at the device during the run (disk_read_ms_per_io) and writes. If the device is slower under THP on, the effect is at the device; if the device latency is equal, the extra wait is in the kernel.
+3. Control: a random-read measurement of the idle device before every run (disk_probe_ms). If it is already slower before THP-on runs, the cause is the device or the machine state, not THP.
+4. Order: repetitions alternate which condition runs first.
+5. Repetitions: 3 per condition, so a 12% gap can be told from noise.
+6. If the gap persists and is at the device: compare the layout of the swap slots (THP on writes 2 MB clusters, THP off 4 KB pages) with blktrace, and repeat on zram.
+
+===============
+6. Running the experiments and reading results
+===============
+Files live in one folder with the compiled programs (memhog, filler, swapager) and sampler.py. Results go to results/exp3/, results/exp4/, and so on, each holding one folder per condition with config.txt, memhog.csv, counters.csv and summary.json, plus experiment.json recording the question and exact settings.
+
+To see the plan: python3 pressure.py list. To test the setup: sudo python3 pressure.py exp5 --quick (results go to results/quick/ and never mix with real ones).
+To run a queue: sudo python3 -u pressure.py exp3 exp4 exp5 exp6 exp7 2>&1 | tee -a pressure_log.txt. 
+
+Run it inside tmux, which keeps running on the node when the ssh connection drops (new session: tmux new -s exp; detach: Ctrl-b then d; return: tmux attach -t exp). If a run is interrupted, running the same command again skips finished runs. Adding a condition or repetition later reuses finished runs.
+tmux does not survive the CloudLab reservation ending, so extend the reservation first (the set takes about 6 hours) and copy results off the machine regularly.
+To analyze: python3 analyze_pressure.py exp3 exp4 exp5 exp6 exp7 (add --results results/<tag> for a tagged batch). Each experiment is analyzed from its own folder, so experiments can be added later without rerunning others. The cross-experiment output is a side-by-side table of medians and a THP-on over THP-off ratio table, not a statistical test.
+
+6.1 Changes made in December 2026 (not yet run on CloudLab)
+- sampler.py records /proc/diskstats counters of the swap device (columns disk_*); pressure.py passes the device name.
+- pressure.py measures the idle swap device before every run (disk_probe_ms), records the device name and whether it is rotational in config.txt, and alternates the order of the conditions between repetitions.
+- pressure.py has --tag NAME: results go to results/NAME/<exp>/, so a new batch (or another swap device) never mixes with, or gets skipped because of, earlier results.
+- pressure.py probe: the eviction-cost probe (5.1).
+- analyze_pressure.py: median second, memory-speed share, collapse time, time per major fault, device latency.
+- The older results in results/exp3 ... results/exp7 were made without these; their disk columns are empty.
+
+6.2 Commands for the next session: the same three commands on each swap device (about 3.6 hours per device)
+Before starting, check on the node: uname -r must print 6.18.0-061800-generic (the kernel of all earlier results; a fresh node may boot another kernel, and results of different kernels must not be mixed); cat /proc/swaps shows which device holds swap; git pull so the node has the December changes. Run inside tmux.
+Session A, SSD swap (the default on a fresh node, nothing to set up). Outputs go to results/ssd/.
+  sudo python3 -u pressure.py probe --tag ssd 2>&1 | tee -a pressure_log.txt
+  sudo python3 -u pressure.py exp3 --reps 3 --seconds 900 --tag ssd 2>&1 | tee -a pressure_log.txt
+  sudo python3 -u pressure.py exp8 --tag ssd 2>&1 | tee -a pressure_log.txt
+  python3 analyze_pressure.py exp3 exp8 --results results/ssd
+Session B, HDD swap (set it up as in 6.3 first). Identical commands with --tag hdd2 and --results results/hdd2.
+Why both: SSD swap removes most of the disk wait (a fault costs about 0.1 ms instead of 4 ms), so kernel costs such as reclaim and splitting become visible. HDD swap is the setting the problem statement is about (scattered writes are expensive) and is comparable with the November results. The probe and exp3 together show how much of each effect depends on the device. The SSD also holds the root filesystem, so keep other disk activity on the node minimal during SSD runs.
+exp3 uses a 900 s access step (the run was flat after the first minutes).
+
+6.3 Switching swap to the spinning disk (sdb is empty: no partitions, no filesystem)
+Check once more that it is empty: sudo wipefs -n /dev/sdb (lists signatures, changes nothing) and lsblk -f. Then:
+  sudo parted -s /dev/sdb mklabel gpt mkpart swap linux-swap 1MiB 8193MiB
+  sudo mkswap /dev/sdb1 ; sudo swapoff -a ; sudo swapon /dev/sdb1 ; cat /proc/swaps     (only sdb1 must be listed)
+To go back to SSD swap: sudo swapoff -a ; sudo swapon /dev/sda99.
+The harness swaps off and on whatever device is active, and records the device and its rotational flag in every config.txt.
+zram (RAM-backed swap) is NOT part of the plan: it has no seek cost, so it would hide the difference between a whole 2 MB write and 512 scattered writes, which is part of what is being studied. It could only serve as a diagnostic for the 12% gap.

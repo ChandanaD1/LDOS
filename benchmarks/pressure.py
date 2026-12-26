@@ -81,6 +81,15 @@ PRESETS = {
                  "cost disappears?",
         pattern="hot-contig", hot_pct=90),
 }
+# Control for exp5, added after the first results: it separates "huge pages were evicted" from "huge pages were split".
+PRESETS["exp8"] = dict(
+    title="Control for exp5: the same moving hot window, but clean swap",
+    varies="swap size: swap is empty (nothing pinned), so free 2 MB regions never run out. Access pattern is the "
+           "same as exp5.",
+    question="Does THP-on throughput still collapse during the moving-window run when swap stays clean and no "
+             "huge page is ever split? If it does, splitting is not the cause.",
+    pattern="moving-hot", move_every=60)
+PROBE_SECONDS = 20          # length of the control measurement of the swap device before every run
 NOT_SETTINGS = ("title", "question", "varies")
 # Changing these later (adding a condition or a repetition) must not invalidate runs that already finished.
 NOT_PART_OF_SETUP = ("conditions", "reps")
@@ -147,6 +156,9 @@ def run_one(run_dir, exp, cond, rep, c):
     if "[%s]" % defrag not in got:
         sys.exit("THP defrag is '%s' but we asked for '%s'" % (got, defrag))
     swap_used_before_kb = sum(u for _, _, u in env.swap_devices())   # measured BEFORE the swap helper runs
+    disk_probe_ms = env.disk_latency_probe(PROBE_SECONDS)            # the device alone, before any memory pressure
+    print("    swap device: random 4 KB read takes %s ms (control measurement)"
+          % ("%.2f" % disk_probe_ms if disk_probe_ms else "n/a"), flush=True)
     free_before_mb = env.node_free_mb(c.numa_node) or 0
     oom_before = env.oom_count()
 
@@ -169,10 +181,13 @@ def run_one(run_dir, exp, cond, rep, c):
                                        node_free_before_fill_mb="%.0f" % free_before_mb,
                                        node_free_after_fill_mb="%.0f" % (free_after_fill_mb or -1)))
         env.append_config(cfg, env.pressure_state_text(c.numa_node))
+        env.append_config(cfg, "swap device: %s, rotational: %s, control read latency: %s ms"
+                          % (env.swap_disk_name(), env.swap_disk_is_rotational(), disk_probe_ms))
         extra = ["--pattern", c.pattern, "--hot-pct", str(c.hot_pct), "--window-mb", str(c.window_mb),
                  "--move-mb", str(c.move_mb), "--move-every", str(c.move_every)]
         s = common.run_memhog(run_dir, c.size_mb, c.seconds, numa_node=c.numa_node,
-                              sampler_node=1 - c.numa_node, perf_events=None, extra_args=extra)
+                              sampler_node=1 - c.numa_node, perf_events=None, extra_args=extra,
+                              disk=env.swap_disk_name())
         if ager is not None and ager.poll() is not None:
             problems.append("swapager exited during the run, so the prepared swap was released")
     except Exception as e:
@@ -186,7 +201,8 @@ def run_one(run_dir, exp, cond, rep, c):
     s.update({"experiment": exp, "condition": cond, "thp": thp, "defrag": defrag, "rep": rep,
               "size_mb": c.size_mb, "avail_pct": c.avail_pct, "pin_swap_mb": c.pin_swap_mb,
               "age_ppm": c.age_ppm, "pattern": c.pattern, "target_free_mb": target_free_mb,
-              "node_free_after_fill_mb": free_after_fill_mb})
+              "node_free_after_fill_mb": free_after_fill_mb, "disk_probe_ms": disk_probe_ms,
+              "swap_rotational": env.swap_disk_is_rotational()})
     problems += check_validity(s, thp, c, target_free_mb, free_after_fill_mb,
                                swap_used_before_kb, env.oom_count() - oom_before)
     s["validity_problems"] = problems
@@ -211,7 +227,7 @@ def run_experiment(name, a, overrides):
         raise Skipped("usable swap is %.0f MB but about %.0f MB must be swapped out; use --force to run anyway"
                       % (have_mb, needed_mb))
 
-    root = os.path.join(common.HERE, "results", "quick" if a.quick else "", name)
+    root = os.path.join(common.HERE, "results", "quick" if a.quick else (a.tag or ""), name)
     os.makedirs(root, exist_ok=True)
     meta_path = os.path.join(root, "experiment.json")
     meta = {"experiment": name, "title": PRESETS[name]["title"], "varies": PRESETS[name]["varies"],
@@ -231,7 +247,9 @@ def run_experiment(name, a, overrides):
           % (name, PRESETS[name]["title"], total, total * (c.seconds + 300) / 60.0), flush=True)
     done = 0
     for rep in range(1, c.reps + 1):
-        for cond in c.conditions:
+        # Odd repetitions run the conditions in the listed order, even ones in reverse (A B, B A, A B, ...), so a
+        # slow drift of the machine or disk cannot favour the condition that always happens to run first.
+        for cond in (c.conditions if rep % 2 == 1 else c.conditions[::-1]):
             done += 1
             run_dir = os.path.join(root, cond, "run%d" % rep)
             if not a.redo and run_finished(run_dir):
@@ -252,9 +270,74 @@ def run_experiment(name, a, overrides):
     print("%s done. results in %s" % (name, root), flush=True)
 
 
+# swap state -> share of swap slots left scattered (parts per million), see swapager.c
+PROBE_CASES = {"clean-swap": 0, "aged-0.5pct": 5000}
+PROBE_MB = 1024
+
+
+def run_probe(a, overrides):
+    """What does ONE eviction cost, whole versus split? No memhog, no memory pressure. swapager's probe mode pushes
+    1 GB of huge pages and then 1 GB of 4 KB pages out to swap and reports, for each, how many huge pages went whole,
+    how many were split first, and how long it took until the data was on disk. Done on clean and on aged swap."""
+    c = settings_for("exp3", overrides)
+    reps = overrides.get("reps") or 3
+    env.setup_swap_environment(c.page_cluster)
+    root = os.path.join(common.HERE, "results", "quick" if a.quick else (a.tag or ""), "probe")
+    print("\n==== probe: cost of one eviction, whole vs split ====\n%d cases x %d repetitions" % (len(PROBE_CASES), reps),
+          flush=True)
+    for rep in range(1, reps + 1):
+        for case, keep_ppm in (PROBE_CASES.items() if rep % 2 == 1 else reversed(list(PROBE_CASES.items()))):
+            run_dir = os.path.join(root, case, "run%d" % rep)
+            if os.path.exists(os.path.join(run_dir, "summary.json")):
+                print("%s, repetition %d: already finished, skipping" % (case, rep), flush=True)
+                continue
+            os.makedirs(run_dir, exist_ok=True)
+            env.cleanup_leftovers()
+            env.reset_swap()
+            common.prepare_run("always", "never")           # THP must be on for the huge-page half of the probe
+            ager = None
+            try:
+                ager, info = env.start_ager(keep_ppm, c.age_fill_mb, 1 - c.numa_node, probe_mb=PROBE_MB)
+            finally:
+                env.stop_ager(ager)
+            with open(os.path.join(run_dir, "summary.json"), "w") as f:
+                json.dump(dict(info, case=case, rep=rep), f, indent=2)
+            print("%s, repetition %d: huge pages whole %s, split first %s, %s s | 4 KB pages: %s s"
+                  % (case, rep, info.get("probe_thp_whole"), info.get("probe_thp_split_first"),
+                     info.get("probe_thp_pageout_s"), info.get("probe_base_pageout_s")), flush=True)
+    print_probe_summary(root)
+
+
+def print_probe_summary(root):
+    """Median over repetitions, per case; also saved as probe_summary.csv next to the runs."""
+    import statistics
+    keys = ["probe_thp_whole", "probe_thp_split_first", "probe_thp_pageout_s", "probe_base_pageout_s"]
+    rows = []
+    for case in PROBE_CASES:
+        runs = []
+        for path in sorted(os.listdir(os.path.join(root, case))) if os.path.isdir(os.path.join(root, case)) else []:
+            try:
+                with open(os.path.join(root, case, path, "summary.json")) as f:
+                    runs.append(json.load(f))
+            except (OSError, ValueError):
+                pass
+        med = {k: statistics.median(float(r[k]) for r in runs if k in r) for k in keys if any(k in r for r in runs)}
+        if med:
+            rows.append(dict(med, case=case, n=len(runs)))
+    print("\nprobe summary (medians; %d MB of each kind pushed to swap)" % PROBE_MB)
+    for r in rows:
+        print("  %-12s n=%d  huge pages: whole %.0f, split first %.0f, %.1f s | 4 KB pages: %.1f s"
+              % (r["case"], r["n"], r.get("probe_thp_whole", 0), r.get("probe_thp_split_first", 0),
+                 r.get("probe_thp_pageout_s", 0), r.get("probe_base_pageout_s", 0)))
+    with open(os.path.join(root, "probe_summary.csv"), "w") as f:
+        f.write("case,n," + ",".join(keys) + "\n")
+        for r in rows:
+            f.write("%s,%d," % (r["case"], r["n"]) + ",".join(str(r.get(k, "")) for k in keys) + "\n")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("experiments", nargs="+", choices=list(PRESETS) + ["list"],
+    ap.add_argument("experiments", nargs="+", choices=list(PRESETS) + ["list", "probe"],
                     help="one or more experiment names; they run one after another in the order given")
     ap.add_argument("--quick", action="store_true", help="1 GB array, 60 s, 1 repetition (harness test)")
     ap.add_argument("--force", action="store_true", help="skip the swap-size check")
@@ -268,6 +351,9 @@ def main():
     ap.add_argument("--pattern", default=None,
                     choices=["random", "sequential", "hot-contig", "hot-scatter", "moving-hot"])
     ap.add_argument("--conditions", nargs="+", default=None, choices=list(CONDITIONS))
+    ap.add_argument("--tag", default=None,
+                    help="keep results in results/<tag>/<exp>/ (a new batch, another swap device, ...) so they "
+                         "never mix with or get skipped because of earlier results")
     a = ap.parse_args()
 
     if "list" in a.experiments:
@@ -279,7 +365,7 @@ def main():
                   % (n, PRESETS[n]["title"], PRESETS[n]["varies"], PRESETS[n]["question"], runs, c.seconds,
                      runs * (c.seconds + 300) / 3600.0))
         return
-    overrides = {k: v for k, v in vars(a).items() if k not in ("experiments", "quick", "force", "redo")}
+    overrides = {k: v for k, v in vars(a).items() if k not in ("experiments", "quick", "force", "redo", "tag")}
     if a.quick:
         overrides.update(size_mb=1024, seconds=60, reps=1)
     experiments = list(dict.fromkeys(a.experiments))          # same experiment named twice runs once
@@ -289,6 +375,8 @@ def main():
 
     hours = 0.0
     for n in experiments:
+        if n == "probe":
+            continue
         c = settings_for(n, overrides)
         hours += c.reps * len(c.conditions) * (c.seconds + 300) / 3600.0
     print("queue: %s (about %.1f hours if no run is skipped)" %(" -> ".join(experiments), hours), flush=True)
@@ -296,7 +384,10 @@ def main():
     outcome = {}
     for n in experiments:
         try:
-            run_experiment(n, a, overrides)
+            if n == "probe":
+                run_probe(a, overrides)
+            else:
+                run_experiment(n, a, overrides)
             outcome[n] = "finished"
         except Skipped as e:                  # one experiment's problem must not stop the rest of the queue
             print("\n==== %s NOT RUN: %s ====" % (n, e), flush=True)

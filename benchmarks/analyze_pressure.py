@@ -31,19 +31,35 @@ COLORS = {"thp-off": "tab:gray", "defrag-never": "tab:green",
 
 FIRST_SPLIT_MIN = 10      # "splitting has started" = this many cumulative splits (one stray split is not a trend)
 BEFORE_AFTER_S = 300      # seconds of throughput averaged before / after that moment
+# A run can be in one of two very different states: waiting for the disk (hundreds to thousands of accesses/s) or
+# running entirely from RAM (millions/s). Above MEMORY_SPEED accesses/s the program is certainly not waiting for swap.
+MEMORY_SPEED = 1000000
+COLLAPSE_S = 30           # "collapsed" = this many seconds in a row below a tenth of MEMORY_SPEED after having reached it
 
 # Values memhog prints itself; derived values are computed below; every other metric is a kernel counter change.
 FROM_PROGRAM = {"alloc_total_s", "access_mean_per_s", "access_majflt", "access_sys_s",
                 "after_alloc_rss_mb", "after_alloc_swap_mb", "end_rss_mb", "end_swap_mb",
-                "after_alloc_anon_huge_mb", "end_anon_huge_mb"}
+                "after_alloc_anon_huge_mb", "end_anon_huge_mb", "disk_probe_ms"}
 DERIVED = {"fallback_fraction", "acc_first", "acc_last", "acc_trend", "refault_ratio",
            "alloc_swpout", "alloc_split", "access_swpout", "access_split",
-           "first_split_s", "acc_before_split", "acc_after_split"}
+           "first_split_s", "acc_before_split", "acc_after_split",
+           "acc_median", "memory_speed_frac", "memory_speed_start_s", "collapse_s",
+           "ms_per_fault", "sys_us_per_fault", "disk_read_ms_per_io", "disk_write_ms_per_io", "disk_write_mb"}
 
 # (key, label, shown in the printed table?)  -- everything is written to the CSV regardless.
 METRICS = [
     ("alloc_total_s", "allocation time (s)", True),
     ("access_mean_per_s", "accesses per second, whole access step", True),
+    ("acc_median", "accesses per second, MEDIAN second of the access step", True),
+    ("memory_speed_frac", "share of seconds running at memory speed (> %d/s)" % MEMORY_SPEED, True),
+    ("memory_speed_start_s", "seconds until memory speed was first reached", True),
+    ("collapse_s", "seconds at which memory speed was lost again (-: never)", True),
+    ("ms_per_fault", "time per major fault (ms; only meaningful when swap-bound)", True),
+    ("sys_us_per_fault", "program's system CPU per major fault (us)", True),
+    ("disk_probe_ms", "control: random 4 KB read of the idle swap device (ms)", True),
+    ("disk_read_ms_per_io", "swap device: average time per read during the run (ms)", True),
+    ("disk_write_ms_per_io", "swap device: average time per write during the run (ms)", True),
+    ("disk_write_mb", "data written to the swap device (MB)", False),
     ("acc_first", "accesses per second, first window", True),
     ("acc_last", "accesses per second, last window", True),
     ("acc_trend", "last window / first window", False),
@@ -88,7 +104,7 @@ METRIC_KEYS = [m[0] for m in METRICS]
 LABEL = {m[0]: m[1] for m in METRICS}
 
 # Columns of the side-by-side comparison across experiments.
-COMPARE_KEYS = ["alloc_total_s", "access_mean_per_s", "thp_swpout", "thp_swpout_fallback", "fallback_fraction",
+COMPARE_KEYS = ["alloc_total_s", "access_mean_per_s", "acc_median", "ms_per_fault", "disk_probe_ms", "collapse_s", "thp_swpout", "thp_swpout_fallback", "fallback_fraction",
                 "alloc_split", "access_split", "first_split_s", "pswpin", "pswpout", "refault_ratio",
                 "allocstall", "pgscan_direct", "cpu_kswapd0_s"]
 
@@ -175,12 +191,28 @@ def load_runs(root):
         if k.get("pswpout"):
             rec["refault_ratio"] = k.get("pswpin", 0) / k["pswpout"]
 
+        elapsed, faults = s.get("access_elapsed_s"), s.get("access_majflt")
+        if isinstance(elapsed, float) and faults:
+            rec["ms_per_fault"] = 1000.0 * elapsed / faults
+            if isinstance(s.get("access_sys_s"), float):
+                rec["sys_us_per_fault"] = 1e6 * s["access_sys_s"] / faults
+        if k.get("disk_reads"):
+            rec["disk_read_ms_per_io"] = k.get("disk_read_ms", 0) / k["disk_reads"]
+        if k.get("disk_writes"):
+            rec["disk_write_ms_per_io"] = k.get("disk_write_ms", 0) / k["disk_writes"]
+            rec["disk_write_mb"] = k.get("disk_write_sectors", 0) * 512 / 1048576.0
+
         series = []        # (seconds since start, accesses per second)
         for r in read_rows(os.path.join(run_dir, "memhog.csv")):
             v = num(r.get("acc_per_s"))
             if v is not None and rec["t0"] is not None:
                 series.append((float(r["epoch"]) - rec["t0"], v))
         vals = [v for _, v in series]
+        if vals:
+            rec["acc_median"] = statistics.median(vals)
+            rec["memory_speed_frac"] = sum(v > MEMORY_SPEED for v in vals) / len(vals)
+            rec["memory_speed_start_s"] = next((t for t, v in series if v > MEMORY_SPEED), None)
+            rec["collapse_s"] = find_collapse(series)
         if len(vals) >= 20:
             w = max(10, min(120, len(vals) // 4))
             rec["window_s"] = w
@@ -196,6 +228,22 @@ def load_runs(root):
                 rec["acc_after_split"] = mean_or_none([v for t, v in series if first <= t < first + BEFORE_AFTER_S])
         runs.append(rec)
     return runs
+
+
+def find_collapse(series):
+    """Second at which a run that had reached memory speed fell back to disk speed for COLLAPSE_S seconds in a row,
+    or None if that never happened."""
+    reached, low = False, 0
+    for i, (_, v) in enumerate(series):
+        if v > MEMORY_SPEED:
+            reached, low = True, 0
+        elif reached and v < MEMORY_SPEED / 10:
+            low += 1
+            if low == COLLAPSE_S:
+                return series[i - COLLAPSE_S + 1][0]
+        else:
+            low = 0
+    return None
 
 
 def median_range(values):
@@ -240,7 +288,7 @@ def print_and_save(exp, runs, summary, outdir):
     if base:
         print("\nspeed relative to THP off (above 1 = faster than THP off):")
         for c in conds:
-            for key, name in (("access_mean_per_s", "whole step"), ("acc_last", "last window")):
+            for key, name in (("acc_median", "median second"), ("access_mean_per_s", "whole step")):
                 a, b = summary[c][key], base[key]
                 if c != "thp-off" and a and b and b[0]:
                     print("  %-24s %-12s %.2fx" % (LABELS[c], name, a[0] / b[0]))
@@ -259,7 +307,7 @@ def print_comparison(exps, all_summaries, path):
             w.writerow([key] + ["" if v is None else v for v in cells])
     print("saved", path)
     print("\n##### THP on (defrag never) divided by THP off, per experiment")
-    ratio_keys = ["alloc_total_s", "access_mean_per_s", "pswpin", "pswpout", "allocstall", "cpu_kswapd0_s"]
+    ratio_keys = ["alloc_total_s", "access_mean_per_s", "acc_median", "ms_per_fault", "disk_read_ms_per_io", "pswpin", "pswpout", "allocstall", "cpu_kswapd0_s"]
     print("%-22s" % "metric" + "".join("%12s" % e for e in exps))
     for key in ratio_keys:
         cells = []
